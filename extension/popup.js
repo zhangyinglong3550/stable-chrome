@@ -1,20 +1,35 @@
+const statusEl = document.getElementById('bridge');
+document.getElementById('extId').textContent = chrome.runtime.id;
+
 async function check() {
-  document.getElementById('extId').textContent = chrome.runtime.id;
-  const el = document.getElementById('bridge');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2500);
   try {
-    const res = await fetch('http://127.0.0.1:19527/health', { cache: 'no-store' });
-    const data = await res.json();
-    if (data.ok) {
-      el.innerHTML = data.extensionOnline
-        ? '<span class="ok">在线（扩展已被识别）</span>'
-        : '<span class="ok">Bridge 在线</span>（等待扩展 poll）';
-    } else {
-      el.innerHTML = '<span class="bad">Bridge 异常</span>';
-    }
-  } catch {
-    el.innerHTML = '<span class="bad">Bridge 未启动</span>（运行 ./scripts/start-bridge.sh）';
+    const res = await fetch('http://127.0.0.1:19527/doctor', { cache: 'no-store', signal: controller.signal });
+    const { extension } = await res.json();
+    const states = {
+      ready: '在线', connecting: '等待首次轮询', executing: '执行命令中',
+      sw_silent: '未收到扩展心跳', command_stuck: '命令超时', poll_stalled: '轮询停滞',
+    };
+    statusEl.textContent = states[extension.status] || (extension.online ? '在线' : '等待扩展连接');
+    statusEl.className = extension.online ? 'ok' : 'bad';
+  } catch (e) {
+    statusEl.className = 'bad';
+    statusEl.textContent = 'Bridge 无响应，请运行 sbc recover';
+    console.warn('[stable-chrome] doctor failed', e);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
-document.getElementById('retry').addEventListener('click', check);
+document.getElementById('retry').addEventListener('click', async () => {
+  try {
+    await chrome.runtime.sendMessage({ type: 'stable-chrome-wake' });
+    setTimeout(check, 350);
+  } catch (e) {
+    statusEl.textContent = '后台未响应，请重新加载扩展';
+    console.warn('[stable-chrome] wake failed', e);
+  }
+});
+document.getElementById('reload').addEventListener('click', () => chrome.runtime.reload());
 check();

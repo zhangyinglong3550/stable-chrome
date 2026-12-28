@@ -10,7 +10,10 @@ import argparse
 import base64
 import json
 import os
+import plistlib
+import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -19,7 +22,10 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-DEFAULT_BRIDGE = os.getenv("STABLE_CHROME_BRIDGE", "http://127.0.0.1:19527")
+LOCAL_BRIDGE = "http://127.0.0.1:19527"
+DEFAULT_BRIDGE = os.getenv("STABLE_CHROME_BRIDGE", LOCAL_BRIDGE)
+SERVICE = "local.stable-chrome.bridge"
+PLIST = Path.home() / "Library" / "LaunchAgents" / (SERVICE + ".plist")
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SKILL_DIR_NAMES = (
     Path(".claude") / "skills" / "stable-chrome",
@@ -38,7 +44,11 @@ def http_json(method: str, path: str, body: Optional[dict] = None, timeout: floa
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        # 本机控制流量不走调用方的 HTTP 代理。
+        open_url = urllib.request.urlopen
+        if req.host.split(":")[0] in ("127.0.0.1", "localhost"):
+            open_url = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+        with open_url(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
             return json.loads(raw) if raw else {}
     except urllib.error.HTTPError as e:
@@ -129,9 +139,96 @@ def link_cli(cli_path: Path) -> Optional[str]:
         return None
 
 
+def service_plist() -> dict:
+    return {
+        "Label": SERVICE,
+        "ProgramArguments": [
+            "/usr/bin/env", "-i", f"HOME={Path.home()}", "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+            "STABLE_CHROME_MANAGED=1", sys.executable, "-B", str(REPO_ROOT / "bridge/server.py"),
+        ],
+        "WorkingDirectory": str(REPO_ROOT),
+        "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 5,
+        "StandardErrorPath": str(REPO_ROOT / "logs/bridge.err"),
+    }
+
+
+def launchctl(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["/bin/launchctl", *args], capture_output=True, text=True, timeout=10)
+
+
+def service_state() -> dict:
+    state = launchctl("list", SERVICE)
+    if state.returncode not in (0, 113):
+        raise RuntimeError(state.stderr.strip() or f"launchctl list failed ({state.returncode})")
+    pid = re.search(r'"PID"\s*=\s*(\d+)', state.stdout)
+    return {"ok": True, "installed": PLIST.is_file(), "loaded": state.returncode == 0,
+            "label": SERVICE, "pid": int(pid[1]) if pid else None}
+
+
+def manage_service(action: str) -> dict:
+    if sys.platform != "darwin" or DEFAULT_BRIDGE.rstrip("/") != LOCAL_BRIDGE:
+        return {"ok": False, "error": "LaunchAgent 仅管理 macOS 本机默认地址 127.0.0.1:19527"}
+    try:
+        domain = f"gui/{os.getuid()}"
+        target = f"{domain}/{SERVICE}"
+        state = service_state()
+        if action == "status":
+            return state
+        if PLIST.is_symlink() or (state["installed"] and plistlib.loads(PLIST.read_bytes()) != service_plist()):
+            raise RuntimeError(f"已有非本仓库或配置不同的 LaunchAgent，请核对 {PLIST}")
+        if state["loaded"] and not state["installed"]:
+            raise RuntimeError("同名服务已加载，无法确认归属")
+        if action in ("stop", "uninstall"):
+            if state["loaded"]:
+                result = launchctl("bootout", target)
+                if result.returncode:
+                    raise RuntimeError(result.stderr.strip())
+            if action == "uninstall" and state["installed"]:
+                PLIST.unlink()
+            return service_state()
+        if not state["installed"] and action != "install":
+            raise RuntimeError("尚未安装，请执行 sbc service install")
+        if not state["loaded"]:
+            with socket.socket() as probe:
+                probe.settimeout(1)
+                if probe.connect_ex(("127.0.0.1", 19527)) == 0:
+                    raise RuntimeError("19527 已有非受管监听进程，请先核实并停止旧 Bridge")
+            if not state["installed"]:
+                PLIST.parent.mkdir(parents=True, exist_ok=True)
+                (REPO_ROOT / "logs").mkdir(exist_ok=True)
+                with PLIST.open("xb") as f:
+                    plistlib.dump(service_plist(), f)
+            result = launchctl("bootstrap", domain, str(PLIST))
+        elif not state["pid"]:
+            result = launchctl("kickstart", target)
+        else:
+            result = None
+        if result is not None and result.returncode:
+            raise RuntimeError(result.stderr.strip() or f"launchctl failed ({result.returncode})")
+        for _ in range(25):
+            state = service_state()
+            if state["pid"]:
+                doctor = http_json("GET", "/doctor", timeout=0.5)
+                if doctor.get("ok") and doctor["bridge"].get("pid") == state["pid"]:
+                    return state
+            time.sleep(0.2)
+        raise RuntimeError("未确认受管 Bridge 正常监听，请检查 logs/bridge.err 和 sbc service status")
+    except (OSError, RuntimeError, subprocess.TimeoutExpired, plistlib.InvalidFileException) as e:
+        return {"ok": False, "error": str(e)}
+
+
+def cmd_service(args: argparse.Namespace) -> int:
+    result = manage_service(args.action)
+    if result["ok"] and args.action in ("install", "start"):
+        result["extensionOnline"] = bool(wait_doctor(2.5).get("extension", {}).get("online"))
+    return out(result, 0 if result["ok"] else 1)
+
+
 def start_bridge_if_needed(root: Path) -> dict:
     if http_json("GET", "/health", timeout=2).get("ok"):
         return {"ok": True, "already": True, "url": DEFAULT_BRIDGE}
+    if sys.platform == "darwin" and PLIST.exists() and DEFAULT_BRIDGE.rstrip("/") == LOCAL_BRIDGE:
+        return manage_service("start")
     log_dir = Path(os.getenv("STABLE_CHROME_LOG_DIR", str(root / "logs")))
     log_dir.mkdir(parents=True, exist_ok=True)
     out_f = open(log_dir / "bridge.out", "ab")
@@ -228,14 +325,16 @@ def cmd_setup(args: argparse.Namespace) -> int:
     if not getattr(args, "no_bridge", False):
         bridge = start_bridge_if_needed(root)
 
-    doctor = http_json("GET", "/doctor", timeout=3) if bridge.get("ok") else {}
+    doctor = wait_doctor(2.5) if bridge.get("ok") else {}
     online = bool((doctor.get("extension") or {}).get("online"))
 
     opened = {"extensionsPage": False, "extensionDir": False}
     if not getattr(args, "no_open", False) and not online:
         opened = open_install_ui(ext_dir)
 
-    if online:
+    if doctor.get("diagnosis") == "version_mismatch":
+        user_action = "扩展版本与磁盘不一致，运行 sbc recover。"
+    elif online:
         user_action = "已就绪：扩展在线，无需再加载。"
     else:
         user_action = (
@@ -264,8 +363,82 @@ def cmd_health(_: argparse.Namespace) -> int:
     return out(r, 0 if r.get("ok") else 1)
 
 
+def diagnose() -> dict:
+    r = http_json("GET", "/doctor", timeout=2)
+    ext = r.get("extension") or {}
+    version = json.loads((REPO_ROOT / "extension/manifest.json").read_text(encoding="utf-8"))["version"]
+    r["expectedVersion"] = version
+    if not r.get("ok"):
+        status = "bridge_unreachable"
+    elif not ext.get("online"):
+        status = "sw_silent"
+    elif ext.get("status") in ("command_stuck", "poll_stalled", "executing", "connecting"):
+        status = ext["status"]
+    elif ext.get("version") and ext["version"] != version:
+        status = "version_mismatch"
+        r["hints"] = ["扩展运行版本与磁盘不一致，运行 sbc recover 热重载。"]
+    else:
+        status = "ready"
+    r["diagnosis"] = status
+    return r
+
+
+def wait_doctor(seconds: float, *, ready_only: bool = False) -> dict:
+    deadline = time.monotonic() + seconds
+    while True:
+        report = diagnose()
+        if report["diagnosis"] == "ready" or time.monotonic() >= deadline:
+            return report
+        if not ready_only and report["diagnosis"] not in ("connecting", "sw_silent", "bridge_unreachable"):
+            return report
+        time.sleep(0.2)
+
+
+def cmd_recover(_: argparse.Namespace) -> int:
+    report = diagnose()
+    initial = report["diagnosis"]
+    actions = []
+    if initial == "bridge_unreachable":
+        if DEFAULT_BRIDGE.rstrip("/") != LOCAL_BRIDGE:
+            return out({"ok": False, "diagnosis": initial, "error": "自愈仅可拉起本机默认 Bridge"}, 1)
+        started = start_bridge_if_needed(REPO_ROOT)
+        if not started["ok"]:
+            return out({"diagnosis": initial, **started}, 1)
+        actions.append("start_bridge")
+        report = wait_doctor(2.5)
+    if report["diagnosis"] in ("sw_silent", "connecting"):
+        report = wait_doctor(8.5)
+    ext = report.get("extension") or {}
+    status = report["diagnosis"]
+    if status in ("command_stuck", "poll_stalled") and ext.get("instanceId"):
+        control = http_json("POST", "/recover", {k: ext[k] for k in ("instanceId", "generation")}, timeout=2)
+        if not control.get("ok"):
+            return out({"ok": False, "diagnosis": status, "error": control.get("error")}, 1)
+        actions.append("wake_worker")
+        report = wait_doctor(33, ready_only=True)
+    if report["diagnosis"] == "version_mismatch" and not report["bridge"].get("pendingCmds"):
+        response = run_cmd("reloadExtension", {}, timeout_ms=5000)
+        if not response.get("ok"):
+            return out({"ok": False, "diagnosis": "version_mismatch", "error": response.get("error"),
+                        "hint": "在 chrome://extensions 点 Stable Chrome Attach 的重新加载。"}, 1)
+        actions.append("reload_extension")
+        report = wait_doctor(10, ready_only=True)
+    status = report["diagnosis"]
+    ok = status in ("ready", "executing")
+    result = {"ok": ok, "initial": initial, "actions": actions, "diagnosis": status,
+              "version": (report.get("extension") or {}).get("version"), "expectedVersion": report["expectedVersion"]}
+    if not ok:
+        result["hint"] = ("运行 sbc service status 检查受管 Bridge。" if status == "bridge_unreachable"
+                          else "在 chrome://extensions 点 Stable Chrome Attach 的重新加载。")
+    elif status == "executing":
+        result["hint"] = "命令仍在截止时间内执行，未中断。"
+    return out(result, 0 if ok else 1)
+
+
 def cmd_doctor(_: argparse.Namespace) -> int:
-    r = http_json("GET", "/doctor", timeout=3)
+    r = diagnose()
+    if r["diagnosis"] in ("sw_silent", "connecting") and r["bridge"].get("uptimeSec", 3) < 3:
+        r = wait_doctor(2.5)
     return out(r, 0 if r.get("ok") and (r.get("extension") or {}).get("online") else 1)
 
 
@@ -273,7 +446,8 @@ def run_cmd(type_: str, params: Optional[dict] = None, timeout_ms: int = 20000) 
     body = {"type": type_, "params": params or {}, "timeoutMs": timeout_ms}
     # also flatten params for convenience
     if params:
-        body.update(params)
+        for key, value in params.items():
+            body.setdefault(key, value)  # 保留外层截止时间，waitFor 需要预留结果回传时间。
     return http_json("POST", "/cmd", body, timeout=timeout_ms / 1000.0 + 5)
 
 
@@ -1004,6 +1178,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("health", help="bridge health").set_defaults(func=cmd_health)
     sub.add_parser("doctor", help="full diagnostics").set_defaults(func=cmd_doctor)
+    sub.add_parser("recover", help="诊断并恢复本地 Bridge 和扩展连接").set_defaults(func=cmd_recover)
+    service = sub.add_parser("service", help="管理 macOS 用户 LaunchAgent")
+    service.add_argument("action", choices=("install", "start", "status", "stop", "uninstall"))
+    service.set_defaults(func=cmd_service)
     setup_p = sub.add_parser(
         "setup",
         help="install skill + start bridge + open Chrome extension page (any agent)",

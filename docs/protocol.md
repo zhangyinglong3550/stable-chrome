@@ -14,7 +14,10 @@
 ```
 
 ### `GET /doctor`
-完整诊断信息。
+返回 `bridge` 和 `extension`。扩展的 `online` 仅表示近期收到请求。用 `status` 区分首次连接、轮询正常、执行中、命令超时、轮询停滞和静默。`lastHelloMs`、`lastPollMs`、`lastExecutingMs`、`lastResultMs` 分别记录注册、轮询入站、执行前确认和有效回执。最近 24 条生命周期事件在 `recentEvents`。CLI 补充 `expectedVersion` 和 `diagnosis`。
+
+### `POST /recover`
+提交当前 `instanceId`、`generation`。仅在该会话的命令或轮询停滞时请求换代，由下一次 hello 返回 `reconnect: true`。
 
 ### `POST /cmd`
 请求：
@@ -38,19 +41,22 @@
 ## Extension 与 Bridge
 
 ### `POST /ext/hello`
-扩展上线注册。
+扩展上线注册。0.2.4 起，hello 带 `instanceId`、`generation`、`startedAtMs`、`version` 和可选的 `event`。执行前另带 `executingId` 确认命令仍有效。新会话接管时撤销旧轮询和未完成请求。旧代请求返回 HTTP 409。未收到新版注册前仍可服务 0.2.3。
 
-### `GET /ext/poll?waitMs=25000`
+### `GET /ext/poll?waitMs=15000&instanceId=...&generation=1`
 长轮询取下一条待执行命令：
 ```json
-{ "ok": true, "cmd": { "id": "cmd_xxx", "type": "openTabs", "params": {} } }
+{ "ok": true, "cmd": { "id": "cmd_xxx", "type": "openTabs", "params": {}, "timeoutMs": 20000, "expiresAt": 1798423019000 } }
 ```
 无命令：
 ```json
 { "ok": true, "cmd": null }
 ```
 
+`expiresAt` 是毫秒级 Unix 时间戳。Bridge 在出队前检查，扩展在执行前复核。过期、被新会话取代或已交付的命令不重放。
+
 ### `POST /ext/result`
+0.2.4 起结果需附带与轮询相同的 `instanceId` 和 `generation`。回包 `accepted: false` 表示命令已失效。
 ```json
 { "id": "cmd_xxx", "ok": true, "result": { ... } }
 ```
@@ -130,6 +136,6 @@
 ## 约定
 
 - `tabId` 一律字符串
-- 扩展离线超过 8s → `extensionOnline=false`
+- 默认超过 32 秒未收到扩展请求时 `extensionOnline=false`
 - 命令默认超时 20s
 - 不允许静默 fallback 到匿名浏览器

@@ -204,7 +204,7 @@ sbc decide --goal "点击登录按钮"
 ## 硬规则
 
 1. **禁止**默认使用 9222 / 复制 profile / 匿名 Chromium 冒充连接成功
-2. 扩展离线时：先 `sbc setup`（或确认 Bridge + 扩展已加载），再重试
+2. 已安装的扩展离线时先跑 `sbc recover`，再用 `sbc doctor` 确认。超时后先核实页面效果，不自动重放原操作。
 3. 自动化页面必须进任务标签分组，减少干扰用户日常浏览
 4. 内网登录页：优先 `claim` 用户已登录标签，不要新开匿名页硬登
 5. **默认不抢浏览器焦点**：`claim` / `start-task` / `new-tab` / `goto` 均静默后台执行；只有显式 `--focus` / `--active` 才前置窗口。
@@ -237,8 +237,7 @@ sbc doctor
 # 未安装：python3 cli/sbc setup
 ```
 
-**所有命令超时、但 doctor 显示扩展在线**  
-轮询循环卡死了（心跳还在发，但不再取命令——`/doctor` 里 `queueSize` 会持续增长）。重载扩展即可恢复；**v0.2.0 起内置停滞看门狗，卡住 60 秒自动换新轮询循环，无需人工干预**。
+0.2.4 起看 `sbc doctor` 的 `diagnosis`。`executing` 表示命令仍在执行。`poll_stalled` 或 `command_stuck` 时用 `sbc recover` 恢复轮询，`version_mismatch` 时它会在空闲时热重载。完全离线时可在扩展弹窗点「唤醒并重新检测」，或在 `chrome://extensions/` 点「重新加载」。macOS 受管 Bridge 用 `sbc service status` 查看。
 
 ## 实现路径
 安装后在仓库根目录找到对应文件：

@@ -40,7 +40,7 @@ Chrome 扩展（MV3）
 - **JEV 决策层（可选）** — `sbc decide` 把「下一步点哪里」变成封闭选择题；没配 key 自动降级，不影响任何基础能力
 - **DOM 操作** — `click`、`fill`、`eval`、`snapshot`、`screenshot`
 - **CDP 网络捕获** — `net-start` / `net-get` / `net-stop` 拦截 XHR/fetch，发现 API
-- **Service Worker 保活 + 卡死自愈** — 用 alarms 防止 MV3 后台被挂起；轮询循环卡住超过 60 秒自动换新（含 `bridgeFetch` 超时保护）
+- **后台重连**。Service Worker 通过 15 秒长轮询取命令，失败后退避重连。闹钟、标签和窗口事件检查轮询进度，过期命令不会再次交付。
 - **兼容 Chrome 136+** — 不依赖 `--remote-debugging-port`
 
 ---
@@ -138,7 +138,9 @@ python3 cli/sbc setup          # Windows: python cli\sbc setup
 
 `setup` 会生成图标、把 skill 拷到常见 Agent 目录（Claude / Cursor / Codex / 通用 `.agents`）、启动 Bridge、打开 `chrome://extensions`。Chrome 不允许脚本静默安装未打包扩展，所以最后请用户：**开发者模式 → 加载已解压 → 输出里的 `extensionDir`**。然后 `python3 cli/sbc doctor`，`extension.online` 应为 `true`。
 
-环境变量可覆盖：`STABLE_CHROME_PORT`、`STABLE_CHROME_HOST`。停止 Bridge：`./scripts/stop-bridge.sh`（Windows 关掉 `setup` 拉起的 Python 进程，或结束 19527 端口）。
+macOS 需要登录自启时，运行 `python3 cli/sbc service install`。如端口已有手动启动的 Bridge，请先确认进程归属和 `sbc doctor` 中的待处理命令均为零，再停止旧进程。安装不会抢占端口。受管 Bridge 仅监听 `127.0.0.1:19527`，使用独立环境。用 `sbc service status` 查看，`sbc service stop` 和 `sbc service start` 停启，`sbc service uninstall` 移除登录自启。普通 `setup` 会复用已安装的服务。
+
+手动启动时可用 `STABLE_CHROME_PORT`、`STABLE_CHROME_HOST` 覆盖 Bridge 地址，CLI 和扩展也要对应配置。停止 Bridge 可用 `./scripts/stop-bridge.sh`。Windows 关闭 `setup` 拉起的 Python 进程。
 
 macOS / Linux 也可以 `./scripts/install.sh`，它只是 `sbc setup` 的包装。Windows 不要跑 `.sh`，直接 `python cli\sbc setup`。
 
@@ -163,7 +165,7 @@ git pull
 python3 cli/sbc setup        # 重新同步 SKILL.md 到各 Agent 目录
 ```
 
-然后到 `chrome://extensions/` 点 stable-chrome 的 🔄 **重新加载** —— 扩展代码变了，MV3 **不会自动热更新**。
+如果更新了 Bridge，请在无待处理命令时重启服务。受管服务使用 `sbc service stop` 和 `sbc service start`。执行 `sbc recover`，在线且空闲的旧版扩展会热重载。扩展完全离线时，到 `chrome://extensions/` 点 Stable Chrome Attach 的「重新加载」。
 
 **验证**：`python3 cli/sbc doctor` 输出里的 `version` 应与 `extension/manifest.json` 一致；skill 是否同步可对比 `skill/SKILL.md` 与 `~/.claude/skills/stable-chrome/SKILL.md`。
 
@@ -175,7 +177,8 @@ python3 cli/sbc setup        # 重新同步 SKILL.md 到各 Agent 目录
 |---|---|
 | `sbc setup` | 装 skill、起 Bridge、打开扩展页 |
 | `sbc health` | Bridge 是否存活 |
-| `sbc doctor` | 完整诊断（Bridge + 扩展） |
+| `sbc doctor` | 查看 Bridge、心跳、轮询、命令和版本诊断 |
+| `sbc recover` | 拉起本地 Bridge，恢复停滞轮询或热重载旧版扩展 |
 | `sbc open-tabs` | 列出真实 Chrome 标签 |
 | `sbc start-task --title NAME [--keep]` | 创建/复用任务标签分组。`--keep` 的页面不参与 10 分钟空闲回收 |
 | `sbc end-task [--keep]` | 结束任务。**默认关闭本任务打开的标签**；`--keep` 留下；`--close-group` 只解散分组 |
@@ -264,14 +267,20 @@ Windows PowerShell 设置环境变量：`$env:STABLE_CHROME_PORT = "19527"`。
 
 ## 排障
 
-**扩展约 20 秒后离线**  
-Chrome 会挂起 MV3 Service Worker。内置 alarm 每 15 秒唤醒一次。若仍离线，到 `chrome://extensions/` 点重新加载。
+先看 `sbc doctor` 的 `diagnosis`。运行 `sbc recover` 后会显示处理前后的状态和实际采取的操作。
 
-**连不上 Bridge**  
-跑 `python3 cli/sbc setup`（或 `./scripts/start-bridge.sh`），再 `sbc health`。Windows：`python cli\sbc setup`。
+| 状态 | 说明 |
+|---|---|
+| `bridge_unreachable` | Bridge 无响应。已安装 LaunchAgent 时优先拉起受管服务 |
+| `sw_silent` | 未收到扩展请求。确认 Chrome 正在运行，在扩展弹窗点「唤醒并重新检测」，仍无响应时点「重新加载扩展」 |
+| `connecting` / `ready` | 等待首次轮询 / 轮询正常 |
+| `executing` | 有命令正在执行，请等它完成 |
+| `command_stuck` / `poll_stalled` | 执行超时 / 有心跳但轮询停滞。恢复请求通过心跳下发 |
+| `version_mismatch` | 运行版和仓库版本不一致。空闲时可热重载 |
 
-**命令超时**  
-扩展可能在执行中途被挂起。先 `sbc doctor`（Windows：`python cli\sbc doctor`），离线则重载扩展再试。
+睡眠会延迟闹钟。已提交给页面的操作可能已经生效，超时后请先核实页面结果，再决定是否重试。Bridge 日志在 `logs/bridge.log`，10 MiB 轮转一次，保留 5 份备份。
+
+运行回归测试需要 Python、pytest 和 Node.js 18+，在仓库执行 `python3 -m pytest -q`。
 
 **Windows 提示找不到 `sbc`**  
 这是正常的：`cli\sbc` 没有 `.exe`。请用 `python cli\sbc ...`。`setup` 不会在 Windows 上做 PATH 软链。

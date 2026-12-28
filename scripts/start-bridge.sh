@@ -7,6 +7,10 @@ PID_FILE="$LOG_DIR/bridge.pid"
 HOST="${STABLE_CHROME_HOST:-127.0.0.1}"
 PORT="${STABLE_CHROME_PORT:-19527}"
 
+if [[ "$(uname -s)" == Darwin && "$PORT" == 19527 && -f "$HOME/Library/LaunchAgents/local.stable-chrome.bridge.plist" ]]; then
+  exec python3 "$ROOT/cli/sbc" service start
+fi
+
 if [[ -f "$PID_FILE" ]] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
   echo "bridge already running pid=$(cat "$PID_FILE")"
   curl -sS "http://$HOST:$PORT/health" || true

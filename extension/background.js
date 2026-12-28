@@ -4,11 +4,14 @@
  */
 
 const BRIDGE = 'http://127.0.0.1:19527';
-const POLL_WAIT_MS = 25000;
-const HELLO_EVERY_MS = 5000;
-// 长轮询最多等 POLL_WAIT_MS，超过这个时间没再往 bridge 要过命令就认定 loop 卡死。
-// 必须大于 POLL_WAIT_MS，否则正常的长轮询会被误判。
-const POLL_STALL_MS = 60000;
+const POLL_WAIT_MS = 15000;
+const POLL_TIMEOUT_MS = 25000;
+const HELLO_TIMEOUT_MS = 3000;
+const RESULT_TIMEOUT_MS = 5000;
+const POLL_STALL_MS = 35000;
+const ALARM = 'stable-chrome-keepalive';
+const INSTANCE_ID = crypto.randomUUID();
+const STARTED_AT = Date.now();
 const DEFAULT_TASK_TITLE = 'Agent 任务';
 const STATE_STORAGE_KEY = 'stableChromeTaskState';
 const LEDGER_KEY = 'stableChromeGroupLedger';
@@ -19,17 +22,13 @@ const LEGACY_CLOSING_SUFFIX = ' · 待关闭';
 const IDLE_TTL_MS = 10 * 60 * 1000;
 const IDLE_WARN_MS = 5 * 60 * 1000;
 
-// SW 被 Chrome 挂起后，上下文重置，pollLoop 会停掉。
-// alarm 唤醒时用此标志判断是否需要重新启动。
-//
-// 注意：单靠这个布尔量不够 —— 如果 loop 卡在某个永不返回的 await 里，
-// _pollRunning 会一直是 true，alarm 的 `if (!_pollRunning)` 永远不成立，
-// 保活机制就被自己的防重入锁挡住了（实测踩过）。所以额外用
-// _pollTick 记录最后一次活动时间，超时即强制换新一代 loop。
 let _pollRunning = false;
 let _pollTick = 0;
-// 代际计数：卡死的旧 loop 恢复后会发现自己已被取代，自行退出，避免两个 loop 并存
 let _pollGen = 0;
+let _pollController;
+let _executingUntil = 0;
+let _lastWake = 0;
+let _alarmCheck;
 let _stateReady = null; // Promise：首次从 storage 恢复完成
 
 // Chrome tabGroups 支持的颜色（新建分组时轮换/随机，避免永远同一色）
@@ -746,12 +745,22 @@ async function createTabInTaskContext(createProps = {}) {
 
 function ensureStateReady() {
   if (!_stateReady) {
-    _stateReady = (async () => {
+    let timer;
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('worker state initialization timed out')), 5000);
+    });
+    const restore = async () => {
       await loadPersistedTaskState();
       await loadLedger();
       await reconcileTaskState();
       await normalizeLegacyGroupTitles();
-    })();
+    };
+    _stateReady = Promise.race([restore(), deadline])
+      .catch((error) => {
+        _stateReady = null;
+        throw error;
+      })
+      .finally(() => clearTimeout(timer));
   }
   return _stateReady;
 }
@@ -779,54 +788,41 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-async function bridgeFetch(path, options = {}) {
-  // 必须带超时：长轮询一旦连接卡住而不返回，await 会永久挂起，
-  // pollLoop 就死在那里（保活也救不回来）。默认比长轮询多留 10s 余量。
-  const { timeoutMs = POLL_WAIT_MS + 10000, ...fetchOptions } = options;
+async function bridgeFetch(path, options) {
+  const { timeoutMs, signal, ...fetchOptions } = options;
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const abort = () => ctrl.abort();
+  if (signal.aborted) abort();
+  signal.addEventListener('abort', abort, { once: true });
+  const timer = setTimeout(abort, timeoutMs);
   try {
-    const res = await fetch(`${BRIDGE}${path}`, {
-      ...fetchOptions,
-      signal: fetchOptions.signal || ctrl.signal,
-      headers: {
-        'Content-Type': 'application/json',
-        ...(fetchOptions.headers || {}),
-      },
+    const res = await fetch(BRIDGE + path, {
+      ...fetchOptions, signal: ctrl.signal, cache: 'no-store',
+      headers: { 'Content-Type': 'application/json' },
     });
-    const text = await res.text();
-    let data;
-    try {
-      data = text ? JSON.parse(text) : {};
-    } catch {
-      throw new Error(`bridge non-json ${res.status}: ${text.slice(0, 200)}`);
-    }
-    if (!res.ok && data?.ok === false) {
-      const err = new Error(data.error || `bridge http ${res.status}`);
-      err.payload = data;
-      throw err;
-    }
+    const data = await res.json();
+    if (!res.ok || !data?.ok) throw new Error(data?.error || `bridge http ${res.status}`);
     return data;
   } finally {
     clearTimeout(timer);
+    signal.removeEventListener('abort', abort);
   }
 }
 
-async function hello() {
-  try {
-    await bridgeFetch('/ext/hello', {
-      method: 'POST',
-      body: JSON.stringify({
-        extensionId: chrome.runtime.id,
-        version: chrome.runtime.getManifest().version,
-        ts: Date.now(),
-      }),
-    });
-    return true;
-  } catch (e) {
-    console.warn('[stable-chrome] hello failed', e);
-    return false;
-  }
+function session(gen) {
+  return { instanceId: INSTANCE_ID, generation: gen };
+}
+
+async function hello(gen, event, executingId) {
+  if (gen !== _pollGen) throw new Error('obsolete worker');
+  const data = await bridgeFetch('/ext/hello', {
+    method: 'POST', timeoutMs: HELLO_TIMEOUT_MS, signal: _pollController.signal,
+    body: JSON.stringify({
+      ...session(gen), extensionId: chrome.runtime.id, version: chrome.runtime.getManifest().version,
+      startedAtMs: STARTED_AT, ts: Date.now(), event, executingId,
+    }),
+  });
+  if (gen === _pollGen && data.reconnect && _executingUntil <= Date.now()) wake('recover', true);
 }
 
 function isRestrictedUrl(url = '') {
@@ -1135,19 +1131,6 @@ async function endTask(closeGroup = false, closeTabs = false, keep = false) {
     previousGroupId: groupId,
     dockWindowId: state.dockWindowId != null ? String(state.dockWindowId) : null,
   };
-}
-
-/** 热重载扩展自身（加载磁盘上最新 background.js）。调用后 SW 会短暂离线再上线。 */
-async function reloadExtension() {
-  // 异步触发，先把结果回传再 reload
-  setTimeout(() => {
-    try {
-      chrome.runtime.reload();
-    } catch (e) {
-      console.warn('reloadExtension failed', e);
-    }
-  }, 200);
-  return { reloading: true };
 }
 
 async function resolveTabId(params = {}) {
@@ -2583,13 +2566,17 @@ async function cookieCopy(params = {}) {
   return { tabId: String(tabId), from, to: origin, count: cookies.length, names: cookies.map((c) => c.name) };
 }
 
-async function handleCommand(cmd) {
+async function handleCommand(cmd, gen) {
   await ensureStateReady();
+  if (gen !== _pollGen || Date.now() >= cmd.expiresAt) throw new Error('expired before dispatch');
+  // 最后一次向 Bridge 核对会话和命令，防止休眠期间已经 504 的动作被执行。
+  await hello(gen, undefined, cmd.id);
+  if (gen !== _pollGen || Date.now() >= cmd.expiresAt) throw new Error('expired before dispatch');
   const type = cmd?.type;
   const params = cmd?.params || {};
   const result = await dispatchCommand(type, params);
   // ping / sweep / reload 不算任务活动，避免把租约无限续上。
-  if (type !== 'ping' && type !== 'sweep' && type !== 'reloadExtension') {
+  if (gen === _pollGen && Date.now() < cmd.expiresAt && type !== 'ping' && type !== 'sweep' && type !== 'reloadExtension') {
     try {
       await touchLease();
     } catch (e) {
@@ -2625,7 +2612,7 @@ async function dispatchCommand(type, params) {
     case 'sweep':
       return sweepGroups(params);
     case 'reloadExtension':
-      return reloadExtension();
+      return { reloading: true };
     case 'setGroupTitle':
       if (state.taskGroupId == null) throw new Error('no task group');
       state.taskTitle = logicalTitle(params.title || state.taskTitle);
@@ -2676,84 +2663,132 @@ async function dispatchCommand(type, params) {
   }
 }
 
-async function postResult(id, ok, result, error) {
+async function runCommand(cmd, gen) {
+  // 旧版 Bridge 未下发绝对截止时刻，仍给本次执行设上限。
+  cmd.expiresAt ??= Date.now() + (cmd.timeoutMs || 20000);
+  if (gen !== _pollGen || Date.now() >= cmd.expiresAt) return;
+  _executingUntil = cmd.expiresAt;
+  const beat = setInterval(() => heartbeat(gen), 10000);
+  let timer;
+  let reply;
   try {
-    await bridgeFetch('/ext/result', {
-      method: 'POST',
-      body: JSON.stringify(ok ? { id, ok: true, result } : { id, ok: false, error: error || 'error' }),
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('command timeout')), cmd.expiresAt - Date.now());
     });
+    const result = await Promise.race([handleCommand(cmd, gen), deadline]);
+    reply = { ok: true, result };
   } catch (e) {
-    console.warn('postResult failed', e);
+    reply = { ok: false, error: String(e?.message || e) };
+  } finally {
+    clearTimeout(timer);
+    clearInterval(beat);
+    if (gen === _pollGen) _executingUntil = 0;
+  }
+  if (gen !== _pollGen) return;
+  if (Date.now() >= cmd.expiresAt) {
+    wake('command-timeout', true);
+    return;
+  }
+  _pollTick = Date.now();
+  const ack = await bridgeFetch('/ext/result', {
+    method: 'POST', timeoutMs: RESULT_TIMEOUT_MS, signal: _pollController.signal,
+    body: JSON.stringify({ ...session(gen), id: cmd.id, ...reply }),
+  });
+  if (gen === _pollGen && cmd.type === 'reloadExtension' && reply.ok &&
+      ack.accepted !== false && Date.now() < cmd.expiresAt) {
+    chrome.runtime.reload();
   }
 }
 
-async function pollLoop() {
-  // 防重入，但如果上一次已经卡死超过 POLL_STALL_MS，就放行并换新一代 loop。
-  // 旧 loop 恢复后会在下一次循环条件里发现 gen 不匹配，自行退出。
-  if (_pollRunning && Date.now() - _pollTick < POLL_STALL_MS) return;
-  if (_pollRunning) {
-    console.warn('[stable-chrome] pollLoop 卡住超过', POLL_STALL_MS, 'ms，强制换新 loop');
-  }
+async function pollLoop(reason, force = false) {
+  if (_pollRunning && _executingUntil > Date.now()) return;
+  if (!force && _pollRunning && Date.now() - _pollTick < POLL_STALL_MS) return;
   const gen = ++_pollGen;
+  _pollController?.abort();
+  _pollController = new AbortController();
   _pollRunning = true;
   _pollTick = Date.now();
-  console.log('[stable-chrome] pollLoop started gen=', gen);
-  while (!state.pollAbort && gen === _pollGen) {
-    _pollTick = Date.now();
-    try {
-      await hello();
-      const data = await bridgeFetch(`/ext/poll?waitMs=${POLL_WAIT_MS}`, { method: 'GET' });
-      const cmd = data?.cmd;
-      if (!cmd) {
-        await sleep(200);
-        continue;
-      }
-      console.log('[stable-chrome] cmd', cmd.id, cmd.type);
+  _executingUntil = 0;
+  let event = gen > 1 && !force ? 'watchdog' : reason;
+  let delay = 500;
+  const query = new URLSearchParams({ ...session(gen), waitMs: POLL_WAIT_MS });
+  try {
+    while (!state.pollAbort && gen === _pollGen) {
+      _pollTick = Date.now();
       try {
-        const result = await handleCommand(cmd);
-        await postResult(cmd.id, true, result);
+        await hello(gen, event);
+        if (gen !== _pollGen) return;
+        event = undefined;
+        const data = await bridgeFetch(`/ext/poll?${query}`, {
+          method: 'GET', timeoutMs: POLL_TIMEOUT_MS, signal: _pollController.signal,
+        });
+        if (gen !== _pollGen) return;
+        _pollTick = Date.now();
+        if (data.cmd) await runCommand(data.cmd, gen);
+        else await sleep(200);
+        delay = 500;
       } catch (e) {
-        await postResult(cmd.id, false, null, String(e?.message || e));
+        if (gen !== _pollGen) return;
+        console.warn('[stable-chrome] bridge retry', delay, e);
+        event = 'reconnected';
+        await sleep(delay);
+        delay = Math.min(delay * 2, 8000);
       }
-    } catch (e) {
-      console.warn('[stable-chrome] poll error', e);
-      await sleep(1500);
     }
+  } finally {
+    if (gen === _pollGen) _pollRunning = false;
   }
-  if (gen === _pollGen) _pollRunning = false;
+}
+
+function heartbeat(gen, reason) {
+  if (gen !== _pollGen) return;
+  hello(gen, reason).catch((e) => {
+    if (gen === _pollGen) console.warn('[stable-chrome] heartbeat failed', e);
+  });
+}
+
+function ensureAlarm() {
+  if (!_alarmCheck) {
+    _alarmCheck = chrome.alarms.get(ALARM).then((alarm) => {
+      if (alarm?.periodInMinutes !== 0.5) return chrome.alarms.create(ALARM, { periodInMinutes: 0.5 });
+    }).catch((e) => console.warn('[stable-chrome] alarm failed', e))
+      .finally(() => { _alarmCheck = null; });
+  }
+}
+
+function wake(reason, force = false) {
+  const light = reason === 'tab' || reason === 'window';
+  if (light && _pollRunning && Date.now() - _lastWake < 5000) return;
+  _lastWake = Date.now();
+  ensureAlarm();
+  const before = _pollGen;
+  pollLoop(reason, force).catch((e) => console.error('[stable-chrome] poll loop', e));
+  if (before === _pollGen && !light) heartbeat(_pollGen, reason);
 }
 
 chrome.tabs.onCreated.addListener((tab) => {
+  wake('tab');
   noteSpawnedTab(tab).catch((e) => console.warn('[stable-chrome] noteSpawnedTab', e));
 });
-
-chrome.runtime.onInstalled.addListener(() => {
-  console.log('[stable-chrome] installed', chrome.runtime.id);
-});
-
-chrome.runtime.onStartup.addListener(() => {
-  console.log('[stable-chrome] startup');
-});
-
-// keep-alive alarm：每 15s 触发一次，唤醒 SW 并确保 pollLoop 在跑
-chrome.alarms.create('stable-chrome-keepalive', { periodInMinutes: 0.25 });
-chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === 'stable-chrome-keepalive') {
-    hello().catch(() => {});
-    // 无条件调用：pollLoop 自己判断是「还在正常跑」还是「已卡死需要换新」。
-    // 早先这里写 `if (!_pollRunning)`，结果 loop 卡在 await 里时该判断恒不成立，
-    // 保活反而彻底失效。
-    pollLoop();
-    ensureStateReady()
-      .then(() => reapIdleGroups())
-      .catch((e) => console.warn('[stable-chrome] reapIdleGroups', e));
+chrome.tabs.onActivated.addListener(() => wake('tab'));
+chrome.windows.onFocusChanged.addListener(() => wake('window'));
+chrome.runtime.onInstalled.addListener(() => wake('installed'));
+chrome.runtime.onStartup.addListener(() => wake('startup'));
+chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (message?.type === 'stable-chrome-wake' && sender.id === chrome.runtime.id) {
+    wake('popup', true);
+    respond({ ok: true, ...session(_pollGen) });
   }
 });
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name !== ALARM) return;
+  wake('alarm');
+  ensureStateReady()
+    .then(() => reapIdleGroups())
+    .catch((e) => console.warn('[stable-chrome] reapIdleGroups', e));
+});
 
-// 启动时先剥掉旧组名前缀，并按租约回收已经闲置的组。不必等 15 秒闹钟。
+wake('boot');
 ensureStateReady()
   .then(() => reapIdleGroups())
   .catch((e) => console.warn('[stable-chrome] startup reap', e));
-
-// start poll loop
-pollLoop();

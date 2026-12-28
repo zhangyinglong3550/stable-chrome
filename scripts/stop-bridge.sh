@@ -4,6 +4,10 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PID_FILE="$ROOT/logs/bridge.pid"
 PORT="${STABLE_CHROME_PORT:-19527}"
 
+if [[ "$(uname -s)" == Darwin && "$PORT" == 19527 && -f "$HOME/Library/LaunchAgents/local.stable-chrome.bridge.plist" ]]; then
+  exec python3 "$ROOT/cli/sbc" service stop
+fi
+
 stopped=0
 if [[ -f "$PID_FILE" ]]; then
   pid="$(cat "$PID_FILE")"
